@@ -38,7 +38,7 @@
 int (*akm_is_sensor_enabled)(uint32_t sensor_type);
 int (*akm_enable_sensor)(uint32_t sensor_type);
 int (*akm_disable_sensor)(uint32_t sensor_type);
-int (*akm_set_delay)(uint32_t sensor_type, uint64_t delay);
+int (*akm_set_delay)(int64_t delay_ns);
 
 int stub_is_sensor_enabled(uint32_t sensor_type) {
     return 0;
@@ -48,24 +48,35 @@ int stub_enable_disable_sensor(uint32_t sensor_type) {
     return -ENODEV;
 }
 
-int stub_set_delay(uint32_t sensor_type, uint64_t delay) {
+int stub_set_delay(int64_t delay_ns) {
     return -ENODEV;
 }
 
 AkmSensor::AkmSensor()
 : SensorBase(NULL, NULL),
       mEnabled(0),
+      mFlushed(0),
       mPendingMask(0),
       mInputReader(32)
 {
     mAccRefCount = 0;
     mMotionValue = 0;
+    for (int i = 0; i < numSensors; i++) {
+        mDelays[i] = 200000000ULL;
+    }
     /* Open the library before opening the input device.  The library
-     * creates a uinput device.
+     * creates a uinput device asynchronously via ueventd, so retry briefly
+     * until /dev/input/eventX appears.
      */
     if (loadAKMLibrary() == 0) {
         data_name = "compass_sensor";
-        data_fd = openInput("compass_sensor");
+        for (int attempt = 0; attempt < 50 && data_fd < 0; attempt++) {
+            data_fd = openInput("compass_sensor");
+            if (data_fd < 0) {
+                usleep(20000);
+            }
+        }
+        ALOGI("AkmSensor: compass_sensor data_fd=%d", data_fd);
     }
 
     memset(mPendingEvents, 0, sizeof(mPendingEvents));
@@ -204,11 +215,18 @@ int AkmSensor::enable(int32_t handle, int en)
 
         ALOGE_IF(err, "Could not change sensor state (%s)", strerror(-err));
         if (!err) {
+            if (en && data_fd < 0 && data_name) {
+                data_fd = openInput(data_name);
+                ALOGI("AkmSensor: late open compass_sensor data_fd=%d", data_fd);
+            }
             if (sensor_type == SENSOR_TYPE_ACCELEROMETER) {
                 en ? mAccRefCount++ : mAccRefCount--;
             }
             mEnabled &= ~(1<<what);
             mEnabled |= (uint32_t(flags)<<what);
+            if (en) {
+                update_delay();
+            }
         }
     }
     return err;
@@ -246,9 +264,8 @@ int AkmSensor::update_delay()
                 wanted = wanted < ns ? wanted : ns;
             }
         }
-        short delay = int64_t(wanted) / 1000000;
-        if (ioctl(dev_fd, ECS_IOCTL_APP_SET_DELAY, &delay)) {
-            return -errno;
+        if (wanted != -1LLU && akm_set_delay) {
+            return akm_set_delay(static_cast<int64_t>(wanted));
         }
     }
     return 0;
@@ -401,7 +418,9 @@ void AkmSensor::processEvent(int code, int value)
 }
 
 int AkmSensor::batch(int handle, int flags, int64_t period_ns, int64_t timeout) {
-    return 0;
+    (void)flags;
+    (void)timeout;
+    return setDelay(handle, period_ns);
 }
 
 int AkmSensor::flush(int handle)

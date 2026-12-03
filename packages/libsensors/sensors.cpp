@@ -247,6 +247,9 @@ int sensors_poll_context_t::activate(int handle, int enabled) {
         usleep(200*1000);
     }
     int err =  mSensors[index]->enable(handle, enabled);
+    if (mPollFds[index].fd < 0) {
+        mPollFds[index].fd = mSensors[index]->getFd();
+    }
     if (enabled && !err) {
         const char wakeMessage(WAKE_MESSAGE);
         int result = write(mWritePipeFd, &wakeMessage, 1);
